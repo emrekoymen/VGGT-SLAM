@@ -157,6 +157,7 @@ def run_pipeline(args):
             "soft_rail_sigma": args.sl4_soft_rail_sigma,
             "soft_rail_projective_sigma": args.sl4_soft_rail_projective_sigma,
         } if not args.use_sim3 else None,
+        "edge_stats": solver.edge_stats,
     }
 
     if not args.vis_map:

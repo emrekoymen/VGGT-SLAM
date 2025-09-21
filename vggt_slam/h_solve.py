@@ -1,164 +1,306 @@
-import open3d as o3d
-import numpy as np
-import torch
-from scipy.linalg import null_space
+"""Robust SL(4) homography estimation utilities for VGGT-SLAM."""
 
-def to_homogeneous(X):
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Optional
+
+import numpy as np
+from scipy.optimize import least_squares
+
+PLANAR_THRESHOLD = 5e-2
+PARALLAX_THRESHOLD = 1e-2
+PROJECTIVE_ROW_NORM_THRESHOLD = 5e-2
+PROJECTIVE_W_DEVIATION = 5e-2
+CONDITION_NUMBER_THRESHOLD = 20.0
+MIN_INLIERS = 12
+
+
+@dataclass
+class HomographyEstimationResult:
+    matrix: np.ndarray
+    inlier_mask: np.ndarray
+    inlier_ratio: float
+    rms_error: float
+    degeneracy: Dict[str, bool]
+    quality: Dict[str, float]
+    fallback_reason: Optional[str] = None
+
+
+def to_homogeneous(X: np.ndarray) -> np.ndarray:
     return np.hstack([X, np.ones((X.shape[0], 1))])
 
-def apply_homography(H, X, debug=False):
+
+def apply_homography(H: np.ndarray, X: np.ndarray) -> np.ndarray:
     X_h = to_homogeneous(X)
     X_trans = (H @ X_h.T).T
-    if debug:
-        print(X_trans[:, 3])
-    return X_trans[:, :3] / X_trans[:, 3:]
+    w = X_trans[:, 3]
+    eps = np.where(np.abs(w) < 1e-9, np.sign(w) * 1e-9 + (w == 0) * 1e-9, w)
+    return X_trans[:, :3] / eps[:, None]
 
-def apply_homography_batch(H_batch: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
-    """
-    Efficiently apply batched 4x4 homographies to 3D points.
-    
-    Args:
-        H_batch: Tensor of shape (B, 4, 4)
-        X:       Tensor of shape (N, 3)
-    Returns:
-        Transformed points: Tensor of shape (B, N, 3)
-    """
-    B = H_batch.shape[0]
-    N = X.shape[0]
-    
-    # Append 1 to each point: (N, 4)
-    ones = torch.ones((N, 1), dtype=X.dtype, device=X.device)
-    X_h = torch.cat([X, ones], dim=1)  # (N, 4)
 
-    # Apply homographies: (B, 4, 4) x (N, 4)^T → (B, 4, N)
-    X_h = X_h.T.unsqueeze(0).expand(B, 4, N)  # (B, 4, N)
-    X_trans = torch.bmm(H_batch, X_h)  # (B, 4, N)
-
-    # Perspective divide
-    X_trans = X_trans[:, :3, :] / X_trans[:, 3:4, :]  # (B, 3, N)
-    
-    # Transpose to (B, N, 3)
-    return X_trans.permute(0, 2, 1)
-
-def estimate_3D_homography(X_src_batch, X_dst_batch):
-    """
-    Estimate batch of 3D Homography.
-    
-    Inputs:
-        X_src_batch: (B, N, 3)
-        X_dst_batch: (B, N, 3)
-        
-    Returns:
-        H_batch: (B, 4, 4)
-    """
-    B, N, _ = X_src_batch.shape
-    ones = np.ones((B, N))
-
-    x, y, z = X_src_batch[:, :, 0], X_src_batch[:, :, 1], X_src_batch[:, :, 2]
-    xp, yp, zp = X_dst_batch[:, :, 0], X_dst_batch[:, :, 1], X_dst_batch[:, :, 2]
-
-    # Prepare matrices
-    A = np.zeros((B, 3 * N, 16))
-
-    stacked_X = np.stack([x, y, z, ones], axis=2)  # (B, N, 4)
-
-    # Fill in A
-    A[:, 0::3, 0:4] = -stacked_X
-    A[:, 0::3, 12:16] = np.stack([x * xp, y * xp, z * xp, xp], axis=2)
-
-    A[:, 1::3, 4:8] = -stacked_X
-    A[:, 1::3, 12:16] = np.stack([x * yp, y * yp, z * yp, yp], axis=2)
-
-    A[:, 2::3, 8:12] = -stacked_X
-    A[:, 2::3, 12:16] = np.stack([x * zp, y * zp, z * zp, zp], axis=2)
-
-    # Solve using null space
-    H_batch = np.zeros((B, 4, 4))
-    for i in range(B):
-        nullvec = null_space(A[i])
-        if nullvec.shape[1] == 0:
-            H_batch[i] = np.eye(4)
-            continue
-
-        H = nullvec[:, 0].reshape(4, 4)
-        if H[3, 3] == 0:
-            H_batch[i] = np.eye(4)
-            continue
-
-        H = H / H[3, 3]
-
-        det = np.linalg.det(H)
-        if np.isnan(det) or det < 0.0001:
-            H_batch[i] = np.eye(4)
-        else:
-            H_batch[i] = H / det**0.25
-
-    return torch.tensor(H_batch, dtype = torch.float32, device='cuda')
-
-def is_planar(X, threshold=5e-2):
+def is_planar(X: np.ndarray, threshold: float = PLANAR_THRESHOLD) -> bool:
     X_centered = X - X.mean(axis=0)
     _, S, _ = np.linalg.svd(X_centered)
+    if S[0] == 0:
+        return True
     normal_strength = S[-1] / S[0]
     return normal_strength < threshold
 
-def scale(X):
+
+def scale(X: np.ndarray):
     centroid = X.mean(axis=0)
-    X_centered = X - centroid  # move centroid to origin
-
-    # Compute average distance to the origin after centering
+    X_centered = X - centroid
     avg_norm = np.linalg.norm(X_centered, axis=1).mean()
-
-    # Desired average distance is sqrt(3)
     desired_avg_norm = np.sqrt(3)
-
-    # Compute the uniform scaling factor
-    scale = desired_avg_norm / avg_norm
-
-    # Construct the 4x4 similarity transform matrix
+    scale_factor = desired_avg_norm / max(avg_norm, 1e-9)
     T = np.eye(4)
-    T[:3, :3] *= scale  # apply scaling
-    T[:3, 3] = -scale * centroid  # apply translation
-
-    X_h = np.hstack([X, np.ones((X.shape[0], 1))])  # shape: (N, 4)
-
-    # Step 2: Apply the transform
-    X_transformed_h = (T @ X_h.T).T  # shape: (N, 4)
-
-    # Step 3: Convert back to 3D (drop the homogeneous coordinate)
+    T[:3, :3] *= scale_factor
+    T[:3, 3] = -scale_factor * centroid
+    X_h = np.hstack([X, np.ones((X.shape[0], 1))])
+    X_transformed_h = (T @ X_h.T).T
     X_transformed = X_transformed_h[:, :3]
-
     return T, X_transformed
 
-def ransac_projective(X1_np, X2_np, threshold=0.01, max_iter=300, sample_size=5):
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    # Convert to torch tensors on GPU
-    X1 = torch.tensor(X1_np, dtype=torch.float32, device=device)
-    X2 = torch.tensor(X2_np, dtype=torch.float32, device=device)
+def _construct_dlt_matrix(X_src: np.ndarray, X_dst: np.ndarray) -> np.ndarray:
+    N = X_src.shape[0]
+    x, y, z = X_src[:, 0], X_src[:, 1], X_src[:, 2]
+    xp, yp, zp = X_dst[:, 0], X_dst[:, 1], X_dst[:, 2]
+    ones = np.ones(N)
+    stacked_X = np.stack([x, y, z, ones], axis=1)
+
+    A = np.zeros((3 * N, 16))
+    A[0::3, 0:4] = -stacked_X
+    A[0::3, 12:16] = np.stack([x * xp, y * xp, z * xp, xp], axis=1)
+
+    A[1::3, 4:8] = -stacked_X
+    A[1::3, 12:16] = np.stack([x * yp, y * yp, z * yp, yp], axis=1)
+
+    A[2::3, 8:12] = -stacked_X
+    A[2::3, 12:16] = np.stack([x * zp, y * zp, z * zp, zp], axis=1)
+
+    return A
+
+
+def estimate_3D_homography(X_src: np.ndarray, X_dst: np.ndarray, weights: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+    if X_src.shape[0] < 5:
+        return None
+
+    A = _construct_dlt_matrix(X_src, X_dst)
+    if weights is not None:
+        weights = np.clip(weights, 1e-6, None)
+        row_weights = np.repeat(np.sqrt(weights), 3)
+        A = A * row_weights[:, None]
+
+    try:
+        _, _, Vt = np.linalg.svd(A, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+
+    H = Vt[-1].reshape(4, 4)
+    if np.abs(H[3, 3]) < 1e-9:
+        return None
+    H = H / H[3, 3]
+
+    det = np.linalg.det(H)
+    if not np.isfinite(det) or np.abs(det) < 1e-12:
+        return None
+    scale = np.sign(det) * (np.abs(det) ** 0.25)
+    if np.abs(scale) < 1e-12:
+        return None
+    H = H / scale
+    H = H / H[3, 3]
+    return H
+
+
+def _pack_matrix(H: np.ndarray) -> np.ndarray:
+    params = H.flatten()
+    return params[:-1]
+
+
+def _unpack_matrix(params: np.ndarray) -> np.ndarray:
+    full = np.empty(16)
+    full[:-1] = params
+    full[-1] = 1.0
+    return full.reshape(4, 4)
+
+
+def refine_homography(H_init: np.ndarray, X_src: np.ndarray, X_dst: np.ndarray, weights: Optional[np.ndarray] = None):
+    if weights is None:
+        weights = np.ones(X_src.shape[0])
+    weights = np.clip(weights, 1e-6, None)
+    sqrt_weights = np.sqrt(weights)
+
+    x0 = _pack_matrix(H_init)
+
+    def residual(params: np.ndarray) -> np.ndarray:
+        H = _unpack_matrix(params)
+        projected = apply_homography(H, X_src)
+        diff = (projected - X_dst) * sqrt_weights[:, None]
+        return diff.reshape(-1)
+
+    try:
+        result = least_squares(residual, x0, max_nfev=50, verbose=0)
+        H_opt = _unpack_matrix(result.x)
+    except Exception:
+        H_opt = H_init.copy()
+
+    if np.abs(H_opt[3, 3]) < 1e-9:
+        H_opt = H_init.copy()
+    H_opt = H_opt / H_opt[3, 3]
+
+    det = np.linalg.det(H_opt)
+    if np.isfinite(det) and np.abs(det) >= 1e-12:
+        scale = np.sign(det) * (np.abs(det) ** 0.25)
+        if np.abs(scale) >= 1e-12:
+            H_opt = H_opt / scale
+            H_opt = H_opt / H_opt[3, 3]
+
+    refined = apply_homography(H_opt, X_src)
+    errors = np.linalg.norm(refined - X_dst, axis=1)
+    rms_error = float(np.sqrt(np.mean(errors ** 2)))
+    return H_opt, rms_error, errors
+
+
+def _compute_quality_metrics(H: np.ndarray) -> Dict[str, float]:
+    linear_block = H[:3, :3]
+    singular_values = np.linalg.svd(linear_block, compute_uv=False)
+    proj_row = H[3, :]
+    return {
+        "sigma_max": float(singular_values.max()),
+        "sigma_min": float(max(singular_values.min(), 1e-12)),
+        "condition_number": float(singular_values.max() / max(singular_values.min(), 1e-12)),
+        "proj_row_norm": float(np.linalg.norm(proj_row[:3])),
+        "proj_row_w": float(proj_row[3]),
+    }
+
+
+def ransac_projective(
+    X1_np: np.ndarray,
+    X2_np: np.ndarray,
+    weights: Optional[np.ndarray] = None,
+    threshold: float = 0.01,
+    max_iter: int = 300,
+    sample_size: int = 5,
+) -> HomographyEstimationResult:
+    X1 = np.asarray(X1_np, dtype=np.float64)
+    X2 = np.asarray(X2_np, dtype=np.float64)
     N = X1.shape[0]
 
-    # Sample indices for each hypothesis.
-    indices = torch.randint(0, N, (max_iter, sample_size), device=device)
+    if N < sample_size:
+        return HomographyEstimationResult(
+            matrix=np.eye(4),
+            inlier_mask=np.zeros(N, dtype=bool),
+            inlier_ratio=0.0,
+            rms_error=float("inf"),
+            degeneracy={"planar": True, "low_parallax": True, "insufficient_inliers": True},
+            quality={"sigma_max": 1.0, "sigma_min": 1.0, "condition_number": 1.0, "proj_row_norm": 0.0, "proj_row_w": 1.0},
+            fallback_reason="insufficient_points",
+        )
 
-    # Gather sampled point sets.
-    X1_samples = torch.stack([X1[idx] for idx in indices])  # (max_iter, sample_size, 3)
-    X2_samples = torch.stack([X2[idx] for idx in indices])  # (max_iter, sample_size, 3)
+    if weights is not None:
+        weights = np.asarray(weights, dtype=np.float64).flatten()
+        weights = np.clip(weights, 0.0, None)
+        if np.sum(weights) <= 0:
+            weights = None
+    sample_probs = None
+    if weights is not None:
+        sample_probs = weights / weights.sum()
 
-    # Estimate homographies.
-    H_ests = estimate_3D_homography(X1_samples.cpu().numpy(), X2_samples.cpu().numpy())
+    best_score = -np.inf
+    best_inliers = np.zeros(N, dtype=bool)
+    best_H = None
 
-    # Apply homographies to all points.
-    X2_preds = apply_homography_batch(H_ests, X1)
+    for _ in range(max_iter):
+        if sample_probs is None:
+            indices = np.random.choice(N, size=sample_size, replace=False)
+        else:
+            try:
+                indices = np.random.choice(N, size=sample_size, replace=False, p=sample_probs)
+            except ValueError:
+                indices = np.random.choice(N, size=sample_size, replace=True, p=sample_probs)
 
-    # Compute Euclidean error.
-    errors = torch.norm(X2_preds - X2[None, :, :], dim=2)
+        subset_src = X1[indices]
+        subset_dst = X2[indices]
 
-    # Compute inlier masks and counts.
-    inlier_masks = errors < threshold  # (max_iter, N)
-    inlier_counts = inlier_masks.sum(dim=1)
+        if is_planar(subset_src) or is_planar(subset_dst):
+            continue
+        baseline = np.linalg.norm(subset_src - subset_dst, axis=1).mean()
+        if baseline < PARALLAX_THRESHOLD:
+            continue
 
-    # Select best hypothesis
-    best_idx = torch.argmax(inlier_counts)
-    best_H = H_ests[best_idx].cpu().numpy()
+        H_candidate = estimate_3D_homography(subset_src, subset_dst)
+        if H_candidate is None:
+            continue
 
-    return best_H
+        projected = apply_homography(H_candidate, X1)
+        errors = np.linalg.norm(projected - X2, axis=1)
+        inliers = errors < threshold
+        if inliers.sum() < sample_size:
+            continue
+
+        if weights is not None:
+            score = weights[inliers].sum()
+        else:
+            score = inliers.sum()
+
+        if score > best_score:
+            best_score = score
+            best_inliers = inliers
+            best_H = H_candidate
+
+    if best_H is None:
+        return HomographyEstimationResult(
+            matrix=np.eye(4),
+            inlier_mask=np.zeros(N, dtype=bool),
+            inlier_ratio=0.0,
+            rms_error=float("inf"),
+            degeneracy={"planar": True, "low_parallax": True, "insufficient_inliers": True},
+            quality={"sigma_max": 1.0, "sigma_min": 1.0, "condition_number": 1.0, "proj_row_norm": 0.0, "proj_row_w": 1.0},
+            fallback_reason="ransac_failed",
+        )
+
+    inlier_count = best_inliers.sum()
+    inlier_ratio = float(inlier_count) / float(N)
+    inlier_weights = weights[best_inliers] if weights is not None else None
+
+    degeneracy_flags = {
+        "planar": bool(is_planar(X1[best_inliers]) or is_planar(X2[best_inliers])),
+        "low_parallax": bool(np.linalg.norm(X1[best_inliers] - X2[best_inliers], axis=1).mean() < PARALLAX_THRESHOLD) if inlier_count > 0 else True,
+        "insufficient_inliers": bool(inlier_count < MIN_INLIERS),
+    }
+
+    refined_H = estimate_3D_homography(X1[best_inliers], X2[best_inliers], inlier_weights)
+    if refined_H is None:
+        refined_H = best_H
+    refined_H, rms_error, refined_errors = refine_homography(refined_H, X1[best_inliers], X2[best_inliers], inlier_weights)
+
+    quality_metrics = _compute_quality_metrics(refined_H)
+
+    fallback_reason = None
+    if degeneracy_flags["insufficient_inliers"]:
+        fallback_reason = "insufficient_inliers"
+    elif degeneracy_flags["planar"]:
+        fallback_reason = "planar_configuration"
+    elif degeneracy_flags["low_parallax"]:
+        fallback_reason = "low_parallax"
+    elif quality_metrics["proj_row_norm"] > PROJECTIVE_ROW_NORM_THRESHOLD:
+        fallback_reason = "projective_row_drift"
+    elif abs(quality_metrics["proj_row_w"] - 1.0) > PROJECTIVE_W_DEVIATION:
+        fallback_reason = "projective_bias"
+    elif quality_metrics["condition_number"] > CONDITION_NUMBER_THRESHOLD:
+        fallback_reason = "ill_conditioned_linear_block"
+
+    full_inlier_mask = np.zeros(N, dtype=bool)
+    full_inlier_mask[best_inliers] = True
+
+    return HomographyEstimationResult(
+        matrix=refined_H,
+        inlier_mask=full_inlier_mask,
+        inlier_ratio=inlier_ratio,
+        rms_error=rms_error,
+        degeneracy=degeneracy_flags,
+        quality=quality_metrics,
+        fallback_reason=fallback_reason,
+    )

@@ -7,3 +7,5 @@
 - Added `scripts/run_baseline_eval.py` to replay datasets in SL(4) and Sim(3) modes, store runtime summaries, and plot accumulated drift metrics under `assets/diagnostics/`.
 - Added configurable SL(4) noise shaping (`make_sl4_noise`) with projective-focused penalties, projective regularizer factors, soft Sim(3) rails, and marginal covariance logging for tracking poorly constrained modes.
 - Exposed new CLI controls (`--sl4_projective_scale`, `--projective_reg_weight`, `--sl4_soft_rails`, etc.) and plumbed them through the solver for experimentation during Milestone 1.
+- Upgraded projective RANSAC with confidence-weighted sampling, weighted DLT refinement, degeneracy checks, and per-edge diagnostics (inlier ratio, RMS error, quality metrics) to stabilise SL(4) homography estimation.
+- Added automatic fallbacks to Sim(3) when projective shear/projective terms exceed thresholds and surfaced evaluation metadata through `solver.edge_stats` and pipeline summaries.

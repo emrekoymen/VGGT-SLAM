@@ -21,6 +21,7 @@ from vggt_slam.submap import Submap
 from vggt_slam.h_solve import ransac_projective
 from vggt_slam.gradio_viewer import TrimeshViewer
 from vggt_slam.graph import SL4OptimizerSettings
+from vggt_slam.sl4_utils import project_sl4_to_sim3
 
 def color_point_cloud_by_confidence(pcd, confidence, cmap='viridis'):
     """
@@ -181,6 +182,8 @@ class Solver:
         self.vis_stride = vis_stride
         self.vis_point_size = vis_point_size
 
+        self.edge_stats: List[Dict[str, object]] = []
+
         print("Starting viser server...")
 
     def set_point_cloud(self, points_in_world_frame, points_colors, name, point_size):
@@ -285,10 +288,16 @@ class Solver:
             prior_submap = self.map.get_submap(prior_pcd_num)
 
             current_pts = world_points[0,...].reshape(-1, 3)
-        
-            # TODO conf should be using the threshold in its own submap
-            good_mask = self.prior_conf > prior_submap.get_conf_threshold() * (conf[0,...,:].reshape(-1) > prior_submap.get_conf_threshold())
-            
+            prior_pts = self.prior_pcd
+
+            prior_conf_flat = np.asarray(self.prior_conf)
+            current_conf_flat = np.asarray(conf[0,...].reshape(-1))
+
+            threshold = prior_submap.get_conf_threshold()
+            good_mask = (prior_conf_flat > threshold) & (current_conf_flat > threshold)
+            if good_mask.sum() < 5:
+                good_mask = np.ones_like(prior_conf_flat, dtype=bool)
+
             if self.use_sim3:
                 # Note we still use H and not T in variable names so we can share code with the Sim3 case, 
                 # and SIM3 and SE3 are also subsets of the SL4 group
@@ -308,7 +317,33 @@ class Solver:
                 world_points *= scale_factor
                 cam_to_world[:, 0:3, 3] *= scale_factor
             else:
-                H_relative = ransac_projective(current_pts[good_mask], self.prior_pcd[good_mask])
+                weights = (prior_conf_flat * current_conf_flat)[good_mask]
+                estimation = ransac_projective(current_pts[good_mask], prior_pts[good_mask], weights=weights)
+                H_relative = estimation.matrix
+                fallback_used = False
+                if estimation.fallback_reason is not None:
+                    fallback_used = True
+                    H_relative = project_sl4_to_sim3(H_relative)
+                    review_flags = getattr(self.current_working_submap, "review_flags", [])
+                    review_flags.append({
+                        "type": "odometry",
+                        "source": int(prior_pcd_num),
+                        "reason": estimation.fallback_reason,
+                    })
+                    self.current_working_submap.review_flags = review_flags
+
+                self.edge_stats.append({
+                    "type": "odometry",
+                    "from": int(prior_pcd_num),
+                    "to": int(new_pcd_num),
+                    "inlier_ratio": float(estimation.inlier_ratio),
+                    "num_inliers": int(estimation.inlier_mask.sum()),
+                    "rms_error": float(estimation.rms_error),
+                    "fallback": bool(fallback_used),
+                    "fallback_reason": estimation.fallback_reason,
+                    "degeneracy": {k: bool(v) for k, v in estimation.degeneracy.items()},
+                    "quality": {k: float(v) for k, v in estimation.quality.items()},
+                })
             
             H_w_submap = prior_submap.get_reference_homography() @ H_relative
 
@@ -355,9 +390,52 @@ class Solver:
                 pose_world_query = gtsam.Pose3(pose_world_query)
                 H_relative_lc = pose_world_detected.between(pose_world_query).matrix()
             else:
-                points_world_detected = self.map.get_submap(loop.detected_submap_id).get_frame_pointcloud(loop.detected_submap_frame).reshape(-1, 3)
+                detected_submap = self.map.get_submap(loop.detected_submap_id)
+                points_world_detected = detected_submap.get_frame_pointcloud(loop.detected_submap_frame).reshape(-1, 3)
                 points_world_query = self.current_working_submap.get_frame_pointcloud(loop_index).reshape(-1, 3)
-                H_relative_lc = ransac_projective(points_world_query, points_world_detected)
+
+                detected_conf = np.asarray(detected_submap.conf[loop.detected_submap_frame].reshape(-1))
+                query_conf = np.asarray(self.current_working_submap.conf[loop_index].reshape(-1))
+                detected_mask = detected_conf > detected_submap.get_conf_threshold()
+                query_mask = query_conf > self.current_working_submap.get_conf_threshold()
+                joint_mask = detected_mask & query_mask
+                if joint_mask.sum() < 5:
+                    joint_mask = np.ones_like(detected_conf, dtype=bool)
+
+                weights = (detected_conf * query_conf)[joint_mask]
+                estimation = ransac_projective(points_world_query[joint_mask], points_world_detected[joint_mask], weights=weights)
+                H_relative_lc = estimation.matrix
+                fallback_used = False
+                if estimation.fallback_reason is not None:
+                    fallback_used = True
+                    H_relative_lc = project_sl4_to_sim3(H_relative_lc)
+                    review_flags = getattr(self.current_working_submap, "review_flags", [])
+                    review_flags.append({
+                        "type": "loop",
+                        "source": int(loop.detected_submap_id),
+                        "reason": estimation.fallback_reason,
+                    })
+                    self.current_working_submap.review_flags = review_flags
+                    detected_flags = getattr(detected_submap, "review_flags", [])
+                    detected_flags.append({
+                        "type": "loop",
+                        "source": int(loop.query_submap_id),
+                        "reason": estimation.fallback_reason,
+                    })
+                    detected_submap.review_flags = detected_flags
+
+                self.edge_stats.append({
+                    "type": "loop",
+                    "from": int(loop.detected_submap_id),
+                    "to": int(loop.query_submap_id),
+                    "inlier_ratio": float(estimation.inlier_ratio),
+                    "num_inliers": int(estimation.inlier_mask.sum()),
+                    "rms_error": float(estimation.rms_error),
+                    "fallback": bool(fallback_used),
+                    "fallback_reason": estimation.fallback_reason,
+                    "degeneracy": {k: bool(v) for k, v in estimation.degeneracy.items()},
+                    "quality": {k: float(v) for k, v in estimation.quality.items()},
+                })
 
 
             self.graph.add_between_factor(loop.detected_submap_id, loop.query_submap_id, H_relative_lc, self.graph.relative_noise)
