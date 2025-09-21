@@ -32,12 +32,10 @@ parser.add_argument("--use_point_map", action="store_true", help="Use point map 
 parser.add_argument("--conf_threshold", type=float, default=25.0, help="Initial percentage of low-confidence points to filter out")
 parser.add_argument("--vis_stride", type=int, default=1, help="Stride interval in the 3D point cloud image for visualization. Try increasing (such as 4) to reduce lag in visualizing large maps.")
 parser.add_argument("--vis_point_size", type=float, default=0.003, help="Visualization point size")
+parser.add_argument("--log_metrics", action="store_true", help="Include drift diagnostics when logging poses")
 
-def main():
-    """
-    Main function that wraps the entire pipeline of VGGT-SLAM.
-    """
-    args = parser.parse_args()
+def run_pipeline(args):
+    """Execute VGGT-SLAM using the provided CLI-style arguments."""
     use_optical_flow_downsample = True
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
@@ -107,19 +105,31 @@ def main():
     print("Total number of submaps in map", solver.map.get_num_submaps())
     print("Total number of loop closures in map", solver.graph.get_num_loops())
 
+    summary = {
+        "device": device,
+        "num_submaps": solver.map.get_num_submaps(),
+        "num_loop_closures": solver.graph.get_num_loops(),
+        "last_optimization": solver.graph.get_last_optimization_stats(),
+        "log_path": None,
+        "dense_log_dir": None,
+    }
+
     if not args.vis_map:
         # just show the map after all submaps have been processed
         solver.update_all_submap_vis()
 
     if args.log_results:
-        solver.map.write_poses_to_file(args.log_path)
+        solver.map.write_poses_to_file(args.log_path, include_metrics=args.log_metrics)
+        summary["log_path"] = args.log_path
 
         # Log the full point cloud as one file, used for visualization.
         # solver.map.write_points_to_file(args.log_path.replace(".txt", "_points.pcd"))
 
         if not args.skip_dense_log:
             # Log the dense point cloud for each submap.
-            solver.map.save_framewise_pointclouds(args.log_path.replace(".txt", "_logs"))
+            dense_dir = args.log_path.replace(".txt", "_logs")
+            solver.map.save_framewise_pointclouds(dense_dir)
+            summary["dense_log_dir"] = dense_dir
 
     if args.plot_focal_lengths:
         # Define a colormap
@@ -135,6 +145,13 @@ def main():
         plt.ylabel("Focal lengths")
         plt.grid()
         plt.show()
+
+    return summary
+
+
+def main():
+    args = parser.parse_args()
+    run_pipeline(args)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,6 @@
+import logging
+import time
+
 import gtsam
 import numpy as np
 import matplotlib.pyplot as plt
@@ -7,6 +10,8 @@ from gtsam import NonlinearFactorGraph, Values, noiseModel
 # `gtsam` should be installed via `gtsam_with_sl4` repository
 from gtsam import SL4, PriorFactorSL4, BetweenFactorSL4
 from gtsam.symbol_shorthand import X
+
+logger = logging.getLogger(__name__)
 
 class PoseGraph:
     def __init__(self):
@@ -29,6 +34,7 @@ class PoseGraph:
         self.anchor_noise = noiseModel.Diagonal.Sigmas([1e-6] * 15)
         self.initialized_nodes = set()
         self.num_loop_closures = 0 # Just used for debugging and analysis
+        self.last_optimization_stats = None
 
     def add_homography(self, key, global_h):
         """Add a new homography node to the graph."""
@@ -69,8 +75,66 @@ class PoseGraph:
     def optimize(self):
         """Optimize the graph and update estimates."""
         optimizer = gtsam.LevenbergMarquardtOptimizer(self.graph, self.values)
+        initial_error = float(optimizer.error())
+        initial_values = Values(self.values)
+
+        start_time = time.perf_counter()
         result = optimizer.optimize()
+        runtime_sec = time.perf_counter() - start_time
+
+        final_error = float(optimizer.error())
         self.values = result  # Update values with optimized results
+
+        factor_errors_before = self._factor_error_snapshot(initial_values)
+        factor_errors_after = self._factor_error_snapshot(result)
+        iterations = getattr(optimizer, "iterations", lambda: None)()
+
+        self.last_optimization_stats = {
+            "initial_error": initial_error,
+            "final_error": final_error,
+            "runtime_sec": runtime_sec,
+            "iterations": iterations,
+            "factor_errors_before": factor_errors_before,
+            "factor_errors_after": factor_errors_after,
+        }
+
+        logger.info(
+            "PoseGraph LM optimize: error %.6f -> %.6f%s (%.3fs)",
+            initial_error,
+            final_error,
+            "" if iterations is None else f" over {iterations} iterations",
+            runtime_sec,
+        )
+
+        return self.last_optimization_stats
+
+    def get_last_optimization_stats(self):
+        """Return diagnostics from the most recent optimization run."""
+        return self.last_optimization_stats
+
+    def _factor_error_snapshot(self, values: Values):
+        """Capture per-factor residuals against a provided set of values."""
+        snapshot = []
+        for idx in range(self.graph.size()):
+            factor = self.graph.at(idx)
+            snapshot.append({
+                "index": idx,
+                "type": type(factor).__name__,
+                "keys": self._format_factor_keys(factor),
+                "error": float(factor.error(values)),
+            })
+        return snapshot
+
+    @staticmethod
+    def _format_factor_keys(factor) -> list:
+        formatted = []
+        for key in factor.keys():
+            try:
+                symbol = gtsam.Symbol(key)
+                formatted.append(f"{symbol.chr()}{symbol.index()}")
+            except Exception:  # pragma: no cover - defensive for non-symbol keys
+                formatted.append(str(key))
+        return formatted
 
     def print_estimates(self):
         """Print the optimized poses."""

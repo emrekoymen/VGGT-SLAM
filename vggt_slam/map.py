@@ -1,4 +1,7 @@
 import os
+import logging
+from typing import Dict, List, Optional, Union
+
 import numpy as np
 import torch
 import open3d as o3d
@@ -7,6 +10,7 @@ from scipy.spatial.transform import Rotation as R
 class GraphMap:
     def __init__(self):
         self.submaps = dict()
+        self.logger = logging.getLogger(__name__)
     
     def get_num_submaps(self):
         return len(self.submaps)
@@ -75,18 +79,91 @@ class GraphMap:
         for k in sorted(self.submaps):
             yield self.submaps[k]
 
-    def write_poses_to_file(self, file_name):
+    def write_poses_to_file(self, file_name: str, include_metrics: bool = False) -> None:
+        """Serialize frame poses to disk with optional homography metrics.
+
+        When ``include_metrics`` is ``True`` additional diagnostic columns are appended
+        per frame: singular values of the linear 3x3 block (ordered descending) and
+        norms of the projective row of the optimized homography associated with the
+        submap. This enables downstream scripts to track scale and shear drift.
+        """
+
+        header_written = False
         with open(file_name, "w") as f:
             for submap in self.ordered_submaps_by_key():
                 poses = submap.get_all_poses_world(ignore_loop_closure_frames=True)
                 frame_ids = submap.get_frame_ids()
                 assert len(poses) == len(frame_ids), "Number of provided poses and number of frame ids do not match"
+
+                homography_metrics = (
+                    self._compute_homography_metrics(submap.get_reference_homography())
+                    if include_metrics else None
+                )
+
+                if include_metrics and not header_written:
+                    columns = [
+                        "# frame_id", "tx", "ty", "tz", "qx", "qy", "qz", "qw",
+                        "sigma_0", "sigma_1", "sigma_2",
+                        "proj_row_norm_xyz", "proj_row_norm",
+                        "proj_row_w"
+                    ]
+                    f.write(" ".join(columns) + "\n")
+                    header_written = True
+
                 for frame_id, pose in zip(frame_ids, poses):
                     x, y, z = pose[0:3, 3]
                     rotation_matrix = pose[0:3, 0:3]
                     quaternion = R.from_matrix(rotation_matrix).as_quat() # x, y, z, w
-                    output = np.array([float(frame_id), x, y, z, *quaternion])
-                    f.write(" ".join(f"{v:.8f}" for v in output) + "\n")
+                    values: List[float] = [float(frame_id), x, y, z, *quaternion]
+
+                    if include_metrics:
+                        if homography_metrics is None:
+                            self.logger.warning(
+                                "Submap %s lacks a reference homography; emitting NaN diagnostics",
+                                submap.get_id(),
+                            )
+                            metrics = [np.nan] * 6
+                        else:
+                            singular_values = homography_metrics["singular_values"]
+                            metrics = [
+                                float(singular_values[0]),
+                                float(singular_values[1]),
+                                float(singular_values[2]),
+                                float(homography_metrics["proj_row_norm_xyz"]),
+                                float(homography_metrics["proj_row_norm"]),
+                                float(homography_metrics["proj_row_w"]),
+                            ]
+                        values.extend(metrics)
+                    f.write(" ".join(f"{v:.8f}" for v in values) + "\n")
+
+    @staticmethod
+    def _compute_homography_metrics(
+        h_matrix: Optional[np.ndarray],
+    ) -> Optional[Dict[str, Union[float, List[float]]]]:
+        """Compute scale/shear metrics for a homography.
+
+        Returns a dictionary containing singular values of the 3x3 linear block,
+        the norm of the projective row (first three components and full row),
+        and the raw projective ``w`` component. ``None`` is returned when the
+        homography has not been initialized.
+        """
+
+        if h_matrix is None:
+            return None
+
+        if h_matrix.shape != (4, 4):
+            raise ValueError("Expected a 4x4 homography matrix for diagnostics")
+
+        linear_block = h_matrix[:3, :3]
+        singular_values = [float(s) for s in np.linalg.svd(linear_block, compute_uv=False)]
+        proj_row = h_matrix[3, :]
+
+        return {
+            "singular_values": singular_values,
+            "proj_row_norm_xyz": float(np.linalg.norm(proj_row[:3])),
+            "proj_row_norm": float(np.linalg.norm(proj_row)),
+            "proj_row_w": float(proj_row[3]),
+        }
 
     def save_framewise_pointclouds(self, file_name):
         os.makedirs(file_name, exist_ok=True)
