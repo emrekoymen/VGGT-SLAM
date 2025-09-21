@@ -1,6 +1,7 @@
 import os
 import glob
 import argparse
+import json
 
 import numpy as np
 import torch
@@ -42,6 +43,10 @@ parser.add_argument("--projective_reg_weight", type=float, default=0.0, help="We
 parser.add_argument("--sl4_soft_rails", action="store_true", help="Add Sim(3) soft-rail factors alongside SL(4) constraints")
 parser.add_argument("--sl4_soft_rail_sigma", type=float, default=0.1, help="Base sigma for Sim(3) soft-rail factors")
 parser.add_argument("--sl4_soft_rail_projective_sigma", type=float, default=10.0, help="Sigma applied to projective entries within soft-rail factors")
+parser.add_argument("--fix_intrinsics", type=str, default=None, help="Path to calibration JSON with fx, fy, cx, cy to override VGGT intrinsics")
+parser.add_argument("--intrinsics_alpha", type=float, default=None, help="Exponential moving average coefficient for intrinsics smoothing (0-1)")
+parser.add_argument("--shared_intrinsics", action="store_true", help="Enable shared least-squares intrinsics adjustment across submaps")
+parser.add_argument("--shared_intrinsics_threshold", type=float, default=1e-3, help="Minimum L2 difference before applying shared intrinsics updates")
 
 def run_pipeline(args):
     """Execute VGGT-SLAM using the provided CLI-style arguments."""
@@ -65,6 +70,24 @@ def run_pipeline(args):
         projective_scale=args.sl4_projective_scale,
         projective_indices=projective_indices,
     )
+
+    fixed_intrinsics_matrix = None
+    calibration_source = None
+    if args.fix_intrinsics:
+        calibration_path = os.path.expanduser(args.fix_intrinsics)
+        if not os.path.exists(calibration_path):
+            raise FileNotFoundError(f"Calibration file not found: {calibration_path}")
+        with open(calibration_path, "r", encoding="utf-8") as fh:
+            calib_data = json.load(fh)
+        for key in ("fx", "fy", "cx", "cy"):
+            if key not in calib_data:
+                raise KeyError(f"Calibration file missing '{key}' entry")
+        fixed_intrinsics_matrix = np.array([
+            [float(calib_data["fx"]), 0.0, float(calib_data["cx"])],
+            [0.0, float(calib_data["fy"]), float(calib_data["cy"])],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float32)
+        calibration_source = calibration_path
     sl4_settings = SL4OptimizerSettings(
         noise=sl4_noise_cfg,
         projective_reg_weight=args.projective_reg_weight,
@@ -81,6 +104,10 @@ def run_pipeline(args):
         vis_stride = args.vis_stride,
         vis_point_size = args.vis_point_size,
         sl4_settings=sl4_settings,
+        fixed_intrinsics=fixed_intrinsics_matrix,
+        intrinsics_alpha=args.intrinsics_alpha,
+        shared_intrinsics=args.shared_intrinsics,
+        shared_intrinsics_threshold=args.shared_intrinsics_threshold,
     )
 
     print("Initializing and loading VGGT model...")
@@ -124,6 +151,7 @@ def run_pipeline(args):
             solver.add_points(predictions)
 
             solver.graph.optimize()
+            solver.post_optimization_update()
             solver.map.update_submap_homographies(solver.graph)
 
             loop_closure_detected = len(predictions["detected_loops"]) > 0
@@ -158,6 +186,14 @@ def run_pipeline(args):
             "soft_rail_projective_sigma": args.sl4_soft_rail_projective_sigma,
         } if not args.use_sim3 else None,
         "edge_stats": solver.edge_stats,
+        "intrinsics_mode": solver.intrinsics_mode,
+        "intrinsics_report": solver.get_intrinsics_report(),
+        "intrinsics_adjustments": solver.intrinsics_adjustments,
+        "fixed_intrinsics": fixed_intrinsics_matrix.tolist() if fixed_intrinsics_matrix is not None else None,
+        "calibration_source": calibration_source,
+        "intrinsics_alpha": args.intrinsics_alpha,
+        "shared_intrinsics": args.shared_intrinsics,
+        "shared_intrinsics_threshold": args.shared_intrinsics_threshold,
     }
 
     if not args.vis_map:

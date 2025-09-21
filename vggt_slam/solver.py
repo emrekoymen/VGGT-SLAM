@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import cv2
@@ -148,7 +148,11 @@ class Solver:
         gradio_mode: bool = False,
         vis_stride: int = 1,         # represents how much the visualized point clouds are sparsified
         vis_point_size: float = 0.001,
-        sl4_settings: Optional[SL4OptimizerSettings] = None):
+        sl4_settings: Optional[SL4OptimizerSettings] = None,
+        fixed_intrinsics: Optional[np.ndarray] = None,
+        intrinsics_alpha: Optional[float] = None,
+        shared_intrinsics: bool = False,
+        shared_intrinsics_threshold: float = 1e-3):
         
         self.init_conf_threshold = init_conf_threshold
         self.use_point_map = use_point_map
@@ -183,8 +187,43 @@ class Solver:
         self.vis_point_size = vis_point_size
 
         self.edge_stats: List[Dict[str, object]] = []
+        self.fixed_intrinsics = None if fixed_intrinsics is None else np.asarray(fixed_intrinsics, dtype=np.float32)
+        self.intrinsics_alpha = intrinsics_alpha if intrinsics_alpha is not None else None
+        if self.intrinsics_alpha is not None:
+            self.intrinsics_alpha = float(np.clip(self.intrinsics_alpha, 0.0, 1.0))
+        self.shared_intrinsics = shared_intrinsics
+        self.shared_intrinsics_threshold = shared_intrinsics_threshold
+        self._ema_intrinsics: Optional[np.ndarray] = None
+        self.intrinsics_mode = (
+            "fixed" if fixed_intrinsics is not None else
+            ("ema" if intrinsics_alpha is not None else "raw")
+        )
+        self.intrinsics_reports: Dict[int, Dict[str, object]] = {}
+        self.intrinsics_adjustments: List[Dict[str, object]] = []
 
         print("Starting viser server...")
+
+    def _process_intrinsics_sequence(self, intrinsics: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        intrinsic_array = np.asarray(intrinsics, dtype=np.float64)
+        raw = intrinsic_array.copy()
+
+        if self.fixed_intrinsics is not None:
+            processed = np.repeat(self.fixed_intrinsics[np.newaxis, :, :], intrinsic_array.shape[0], axis=0)
+            self._ema_intrinsics = processed[-1]
+            return processed.astype(np.float32), raw.astype(np.float32)
+
+        processed = intrinsic_array.copy()
+        if self.intrinsics_alpha is not None:
+            alpha = np.clip(self.intrinsics_alpha, 0.0, 1.0)
+            if self._ema_intrinsics is None:
+                self._ema_intrinsics = processed[0]
+            for i in range(processed.shape[0]):
+                self._ema_intrinsics = alpha * self._ema_intrinsics + (1.0 - alpha) * processed[i]
+                processed[i] = self._ema_intrinsics
+        else:
+            self._ema_intrinsics = processed[-1]
+
+        return processed.astype(np.float32), raw.astype(np.float32)
 
     def set_point_cloud(self, points_in_world_frame, points_colors, name, point_size):
         if self.gradio_mode:
@@ -249,6 +288,7 @@ class Solver:
 
         extrinsics_cam = pred_dict["extrinsic"]  # (S, 3, 4)
         intrinsics_cam = pred_dict["intrinsic"]  # (S, 3, 3)
+        intrinsics_raw = pred_dict.get("intrinsic_raw")
         # print(intrinsics_cam)
 
         detected_loops = pred_dict["detected_loops"]
@@ -324,13 +364,11 @@ class Solver:
                 if estimation.fallback_reason is not None:
                     fallback_used = True
                     H_relative = project_sl4_to_sim3(H_relative)
-                    review_flags = getattr(self.current_working_submap, "review_flags", [])
-                    review_flags.append({
+                    self.current_working_submap.add_review_flag({
                         "type": "odometry",
                         "source": int(prior_pcd_num),
                         "reason": estimation.fallback_reason,
                     })
-                    self.current_working_submap.review_flags = review_flags
 
                 self.edge_stats.append({
                     "type": "odometry",
@@ -374,7 +412,7 @@ class Solver:
         # Create and add submap.
         self.current_working_submap.set_reference_homography(H_w_submap)
         self.current_working_submap.add_all_poses(cam_to_world)
-        self.current_working_submap.add_all_points(world_points, colors, conf, self.init_conf_threshold, intrinsics_cam)
+        self.current_working_submap.add_all_points(world_points, colors, conf, self.init_conf_threshold, intrinsics_cam, intrinsics_raw=intrinsics_raw)
         self.current_working_submap.set_conf_masks(conf) # TODO should make this work for point cloud conf as well
 
         # Add in loop closures if any were detected.
@@ -409,20 +447,16 @@ class Solver:
                 if estimation.fallback_reason is not None:
                     fallback_used = True
                     H_relative_lc = project_sl4_to_sim3(H_relative_lc)
-                    review_flags = getattr(self.current_working_submap, "review_flags", [])
-                    review_flags.append({
+                    self.current_working_submap.add_review_flag({
                         "type": "loop",
                         "source": int(loop.detected_submap_id),
                         "reason": estimation.fallback_reason,
                     })
-                    self.current_working_submap.review_flags = review_flags
-                    detected_flags = getattr(detected_submap, "review_flags", [])
-                    detected_flags.append({
+                    detected_submap.add_review_flag({
                         "type": "loop",
                         "source": int(loop.query_submap_id),
                         "reason": estimation.fallback_reason,
                     })
-                    detected_submap.review_flags = detected_flags
 
                 self.edge_stats.append({
                     "type": "loop",
@@ -467,6 +501,7 @@ class Solver:
 
 
         self.map.add_submap(self.current_working_submap)
+        self._record_submap_intrinsics(self.current_working_submap)
 
 
     def sample_pixel_coordinates(self, H, W, n):
@@ -517,8 +552,22 @@ class Solver:
                 predictions = model(images)
 
         extrinsic, intrinsic = pose_encoding_to_extri_intri(predictions["pose_enc"], images.shape[-2:])
-        predictions["extrinsic"] = extrinsic
-        predictions["intrinsic"] = intrinsic
+
+        if hasattr(extrinsic, "cpu"):
+            extrinsic_np = extrinsic.cpu().numpy()
+        else:
+            extrinsic_np = np.asarray(extrinsic)
+
+        if hasattr(intrinsic, "cpu"):
+            intrinsic_np = intrinsic.cpu().numpy()
+        else:
+            intrinsic_np = np.asarray(intrinsic)
+
+        intrinsic_processed, intrinsic_raw = self._process_intrinsics_sequence(intrinsic_np)
+
+        predictions["extrinsic"] = extrinsic_np.astype(np.float32)
+        predictions["intrinsic"] = intrinsic_processed
+        predictions["intrinsic_raw"] = intrinsic_raw
         predictions["detected_loops"] = detected_loops
 
         for key in predictions.keys():
@@ -526,3 +575,63 @@ class Solver:
                 predictions[key] = predictions[key].cpu().numpy().squeeze(0)  # remove batch dimension and convert to numpy
 
         return predictions
+
+    def _record_submap_intrinsics(self, submap: Submap) -> None:
+        summary = submap.get_intrinsics_summary()
+        if summary is None:
+            return
+        self.intrinsics_reports[int(submap.get_id())] = summary
+
+    def _adjust_shared_intrinsics(self) -> None:
+        if not self.shared_intrinsics:
+            return
+
+        sequences = []
+        submaps: List[Submap] = []
+        for submap in self.map.get_submaps():
+            seq = submap.get_intrinsics_sequence()
+            if seq is None:
+                continue
+            sequences.append(seq)
+            submaps.append(submap)
+
+        if not sequences:
+            return
+
+        combined = np.concatenate(sequences, axis=0)
+        target = combined.mean(axis=0)
+        # enforce canonical intrinsics structure
+        target[0, 1] = 0.0
+        target[1, 0] = 0.0
+        target[2, :] = np.array([0.0, 0.0, 1.0])
+
+        adjustments_made = False
+        for submap, seq in zip(submaps, sequences):
+            mean_sub = seq.mean(axis=0)
+            delta = float(np.linalg.norm(mean_sub - target))
+            if delta <= self.shared_intrinsics_threshold:
+                continue
+
+            new_seq = np.repeat(target[np.newaxis, :, :], seq.shape[0], axis=0)
+            submap.set_intrinsics(new_seq)
+            self._record_submap_intrinsics(submap)
+            submap.add_review_flag({
+                "type": "shared_intrinsics_adjustment",
+                "source": int(submap.get_id()),
+                "reason": "shared_mean_alignment",
+                "delta": delta,
+            })
+            self.intrinsics_adjustments.append({
+                "submap_id": int(submap.get_id()),
+                "delta": delta,
+            })
+            adjustments_made = True
+
+        if adjustments_made:
+            self._ema_intrinsics = target
+
+    def post_optimization_update(self) -> None:
+        self._adjust_shared_intrinsics()
+
+    def get_intrinsics_report(self) -> Dict[int, Dict[str, object]]:
+        return self.intrinsics_reports

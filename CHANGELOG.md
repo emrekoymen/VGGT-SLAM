@@ -9,3 +9,5 @@
 - Exposed new CLI controls (`--sl4_projective_scale`, `--projective_reg_weight`, `--sl4_soft_rails`, etc.) and plumbed them through the solver for experimentation during Milestone 1.
 - Upgraded projective RANSAC with confidence-weighted sampling, weighted DLT refinement, degeneracy checks, and per-edge diagnostics (inlier ratio, RMS error, quality metrics) to stabilise SL(4) homography estimation.
 - Added automatic fallbacks to Sim(3) when projective shear/projective terms exceed thresholds and surfaced evaluation metadata through `solver.edge_stats` and pipeline summaries.
+- Submaps now record raw/processed intrinsics statistics; solver exports per-edge and per-submap diagnostics plus review flags for drift triage.
+- Added calibration override (`--fix_intrinsics`), exponential moving average smoothing (`--intrinsics_alpha`), and a shared-intrinsics adjustment pass to enforce cross-submap consistency.

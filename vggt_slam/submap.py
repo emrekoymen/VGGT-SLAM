@@ -1,5 +1,7 @@
 import re
 import os
+from typing import Dict, List, Optional
+
 import cv2
 import torch
 import numpy as np
@@ -22,16 +24,31 @@ class Submap:
         self.voxelized_points = None
         self.last_non_loop_frame_index = None
         self.frame_ids = None
+        self.intrinsics_raw = None
+        self.intrinsics_processed = None
+        self.intrinsics_stats = None
+        self.review_flags: List[Dict[str, object]] = []
     
     def add_all_poses(self, poses):
         self.poses = poses
 
-    def add_all_points(self, points, colors, conf, conf_threshold_percentile, intrinsics):
+    def add_all_points(self, points, colors, conf, conf_threshold_percentile, intrinsics, intrinsics_raw: Optional[np.ndarray] = None):
         self.pointclouds = points
         self.colors = colors
         self.conf = conf
         self.conf_threshold = np.percentile(self.conf, conf_threshold_percentile)
+        self.set_intrinsics(intrinsics, intrinsics_raw)
+    
+    def set_intrinsics(self, intrinsics: np.ndarray, intrinsics_raw: Optional[np.ndarray] = None):
+        if intrinsics is None:
+            return
         self.vggt_intrinscs = intrinsics
+        self.intrinsics_processed = intrinsics
+        if intrinsics_raw is not None:
+            self.intrinsics_raw = intrinsics_raw
+        elif self.intrinsics_raw is None:
+            self.intrinsics_raw = intrinsics
+        self.intrinsics_stats = self._compute_intrinsics_summary()
             
     def add_all_frames(self, frames):
         self.frames = frames
@@ -103,6 +120,9 @@ class Submap:
     
     def set_conf_masks(self, conf_masks):
         self.conf_masks = conf_masks
+
+    def add_review_flag(self, flag: Dict[str, object]) -> None:
+        self.review_flags.append(flag)
 
     def get_reference_homography(self):
         return self.H_world_map
@@ -180,3 +200,50 @@ class Submap:
         colors = self.filter_data_by_confidence(self.colors, stride)
         return colors.reshape(-1, 3)
 
+    def get_intrinsics_sequence(self) -> Optional[np.ndarray]:
+        return self.intrinsics_processed
+
+    def _intrinsic_components(self, intrinsics: np.ndarray) -> Dict[str, np.ndarray]:
+        fx = intrinsics[:, 0, 0]
+        fy = intrinsics[:, 1, 1]
+        cx = intrinsics[:, 0, 2]
+        cy = intrinsics[:, 1, 2]
+        return {
+            "fx": fx,
+            "fy": fy,
+            "cx": cx,
+            "cy": cy,
+        }
+
+    def _stats_dict(self, values: np.ndarray) -> Dict[str, float]:
+        return {
+            "mean": float(np.mean(values)),
+            "std": float(np.std(values)),
+            "min": float(np.min(values)),
+            "max": float(np.max(values)),
+        }
+
+    def _compute_intrinsics_summary(self) -> Optional[Dict[str, object]]:
+        if self.intrinsics_processed is None:
+            return None
+
+        summary: Dict[str, object] = {
+            "frames": int(self.intrinsics_processed.shape[0]),
+        }
+
+        if self.intrinsics_raw is not None:
+            raw_components = self._intrinsic_components(np.asarray(self.intrinsics_raw))
+            summary["raw"] = {name: self._stats_dict(vals) for name, vals in raw_components.items()}
+
+        processed_components = self._intrinsic_components(np.asarray(self.intrinsics_processed))
+        summary["processed"] = {name: self._stats_dict(vals) for name, vals in processed_components.items()}
+        summary["review_flags"] = list(self.review_flags)
+        return summary
+
+    def get_intrinsics_summary(self) -> Optional[Dict[str, object]]:
+        if self.intrinsics_stats is None:
+            return None
+        # Always include up-to-date review flags
+        stats = dict(self.intrinsics_stats)
+        stats["review_flags"] = list(self.review_flags)
+        return stats
