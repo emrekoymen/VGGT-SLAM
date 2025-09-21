@@ -1,5 +1,7 @@
 import logging
 import time
+from dataclasses import dataclass, field
+from typing import Iterable, Optional, Sequence, Tuple
 
 import gtsam
 import numpy as np
@@ -11,27 +13,51 @@ from gtsam import NonlinearFactorGraph, Values, noiseModel
 from gtsam import SL4, PriorFactorSL4, BetweenFactorSL4
 from gtsam.symbol_shorthand import X
 
+from vggt_slam import factors as slam_factors
+from vggt_slam.sl4_utils import SL4NoiseConfig, make_sl4_noise, project_sl4_to_sim3
+
 logger = logging.getLogger(__name__)
 
+@dataclass
+class SL4OptimizerSettings:
+    noise: SL4NoiseConfig = field(default_factory=SL4NoiseConfig)
+    projective_reg_weight: float = 0.0
+    soft_rails: bool = False
+    soft_rail_sigma: float = 0.1
+    soft_rail_projective_sigma: float = 10.0
+
+    @property
+    def projective_reg_sigma(self) -> Optional[float]:
+        if self.projective_reg_weight <= 0:
+            return None
+        return 1.0 / self.projective_reg_weight
+
+
 class PoseGraph:
-    def __init__(self):
-        """Initialize a factor graph for Pose3 nodes with BetweenFactors."""
+    def __init__(self, settings: Optional[SL4OptimizerSettings] = None):
+        """Initialize a factor graph for SL(4) nodes with configurable regularization."""
+        self.settings = settings or SL4OptimizerSettings()
         self.graph = NonlinearFactorGraph()
         self.values = Values()
-        # n = 0.05*np.ones(15, dtype=float)
-        # n[3] = 1e-6
-        # n[7] = 1e-6
-        # n[11] = 1e-6
 
-        # n[1] = 1e-6
-        # n[2] = 1e-6
-        # n[4] = 1e-6
-        # n[6] = 1e-6
-        # n[8] = 1e-6
-        # n[9] = 1e-6
-        # n[10] = 1e-6
-        self.relative_noise = noiseModel.Diagonal.Sigmas(0.05*np.ones(15, dtype=float))
-        self.anchor_noise = noiseModel.Diagonal.Sigmas([1e-6] * 15)
+        noise_cfg = self.settings.noise
+        projective_sigma = noise_cfg.projective_sigma()
+        self.relative_noise = make_sl4_noise(
+            base_sigma=noise_cfg.base_sigma,
+            projective_sigma=projective_sigma,
+            projective_indices=noise_cfg.projective_indices,
+        )
+        anchor_sigmas = np.full(15, noise_cfg.anchor_sigma, dtype=float)
+        self.anchor_noise = noiseModel.Diagonal.Sigmas(anchor_sigmas)
+        self.projective_regularizer_sigma = self.settings.projective_reg_sigma
+        self.projective_indices = tuple(noise_cfg.projective_indices)
+        self.soft_rail_noise = None
+        if self.settings.soft_rails:
+            self.soft_rail_noise = make_sl4_noise(
+                base_sigma=self.settings.soft_rail_sigma,
+                projective_sigma=self.settings.soft_rail_projective_sigma,
+                projective_indices=noise_cfg.projective_indices,
+            )
         self.initialized_nodes = set()
         self.num_loop_closures = 0 # Just used for debugging and analysis
         self.last_optimization_stats = None
@@ -45,6 +71,7 @@ class PoseGraph:
             return
         self.values.insert(key, SL4(global_h))
         self.initialized_nodes.add(key)
+        self._maybe_add_projective_regularizer(key)
 
     def add_between_factor(self, key1, key2, relative_h, noise):
         """Add a relative SL4 constraint between two nodes."""
@@ -52,7 +79,12 @@ class PoseGraph:
         key2 = X(key2)
         if key1 not in self.initialized_nodes or key2 not in self.initialized_nodes:
             raise ValueError(f"Both poses {key1} and {key2} must exist before adding a factor.")
-        self.graph.add(gtsam.BetweenFactorSL4(key1, key2, SL4(relative_h), noise))
+        between = gtsam.BetweenFactorSL4(key1, key2, SL4(relative_h), noise)
+        self.graph.add(between)
+        if self.soft_rail_noise is not None:
+            sim3_matrix = project_sl4_to_sim3(relative_h)
+            sim_factor = gtsam.BetweenFactorSL4(key1, key2, SL4(sim3_matrix), self.soft_rail_noise)
+            self.graph.add(sim_factor)
     
     def add_prior_factor(self, key, global_h, noise):
         key = X(key)
@@ -88,6 +120,7 @@ class PoseGraph:
         factor_errors_before = self._factor_error_snapshot(initial_values)
         factor_errors_after = self._factor_error_snapshot(result)
         iterations = getattr(optimizer, "iterations", lambda: None)()
+        marginals = self._compute_marginals()
 
         self.last_optimization_stats = {
             "initial_error": initial_error,
@@ -96,6 +129,7 @@ class PoseGraph:
             "iterations": iterations,
             "factor_errors_before": factor_errors_before,
             "factor_errors_after": factor_errors_after,
+            "state_marginals": marginals,
         }
 
         logger.info(
@@ -111,6 +145,34 @@ class PoseGraph:
     def get_last_optimization_stats(self):
         """Return diagnostics from the most recent optimization run."""
         return self.last_optimization_stats
+
+    def _compute_marginals(self):
+        """Compute marginal covariances for each SL(4) node."""
+        try:
+            marginals = gtsam.Marginals(self.graph, self.values)
+        except RuntimeError as exc:  # gtsam throws when factor graph is singular
+            logger.warning("Failed to compute SL4 marginals: %s", exc)
+            return None
+
+        summary = {}
+        for key in sorted(self.initialized_nodes):
+            cov = marginals.marginalCovariance(key)
+            diag = np.sqrt(np.maximum(np.diag(cov), 0.0))
+            summary[self._format_key(key)] = diag.tolist()
+        return summary
+
+    def _format_key(self, key: int) -> str:
+        try:
+            symbol = gtsam.Symbol(key)
+            return f"{symbol.chr()}{symbol.index()}"
+        except Exception:  # pragma: no cover
+            return str(key)
+
+    def _maybe_add_projective_regularizer(self, key: int) -> None:
+        if self.projective_regularizer_sigma is None:
+            return
+        factor = slam_factors.create_projective_regularizer_factor(key, self.projective_regularizer_sigma)
+        self.graph.add(factor)
 
     def _factor_error_snapshot(self, values: Values):
         """Capture per-factor residuals against a provided set of values."""

@@ -1,3 +1,5 @@
+from typing import Dict, List, Optional
+
 import numpy as np
 import cv2
 import gtsam
@@ -18,6 +20,7 @@ from vggt_slam.map import GraphMap
 from vggt_slam.submap import Submap
 from vggt_slam.h_solve import ransac_projective
 from vggt_slam.gradio_viewer import TrimeshViewer
+from vggt_slam.graph import SL4OptimizerSettings
 
 def color_point_cloud_by_confidence(pcd, confidence, cmap='viridis'):
     """
@@ -143,7 +146,8 @@ class Solver:
         use_sim3: bool = False,
         gradio_mode: bool = False,
         vis_stride: int = 1,         # represents how much the visualized point clouds are sparsified
-        vis_point_size: float = 0.001):
+        vis_point_size: float = 0.001,
+        sl4_settings: Optional[SL4OptimizerSettings] = None):
         
         self.init_conf_threshold = init_conf_threshold
         self.use_point_map = use_point_map
@@ -159,9 +163,10 @@ class Solver:
         self.use_sim3 = use_sim3
         if self.use_sim3:
             from vggt_slam.graph_se3 import PoseGraph
+            self.graph = PoseGraph()
         else:
             from vggt_slam.graph import PoseGraph
-        self.graph = PoseGraph()
+            self.graph = PoseGraph(sl4_settings)
 
         self.image_retrieval = ImageRetrieval()
         self.current_working_submap = None

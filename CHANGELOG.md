@@ -5,3 +5,5 @@
 - Captured pre/post optimization errors and per-factor residuals in `PoseGraph.optimize`, exposing a structured summary for evaluation tooling.
 - Introduced `--log_metrics` CLI flag and `run_pipeline` helper in `main.py` to make pose logging reusable by automation scripts.
 - Added `scripts/run_baseline_eval.py` to replay datasets in SL(4) and Sim(3) modes, store runtime summaries, and plot accumulated drift metrics under `assets/diagnostics/`.
+- Added configurable SL(4) noise shaping (`make_sl4_noise`) with projective-focused penalties, projective regularizer factors, soft Sim(3) rails, and marginal covariance logging for tracking poorly constrained modes.
+- Exposed new CLI controls (`--sl4_projective_scale`, `--projective_reg_weight`, `--sl4_soft_rails`, etc.) and plumbed them through the solver for experimentation during Milestone 1.

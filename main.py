@@ -10,6 +10,8 @@ import matplotlib.pyplot as plt
 
 import vggt_slam.slam_utils as utils
 from vggt_slam.solver import Solver
+from vggt_slam.graph import SL4OptimizerSettings
+from vggt_slam.sl4_utils import SL4NoiseConfig
 
 from vggt.models.vggt import VGGT
 
@@ -33,12 +35,43 @@ parser.add_argument("--conf_threshold", type=float, default=25.0, help="Initial 
 parser.add_argument("--vis_stride", type=int, default=1, help="Stride interval in the 3D point cloud image for visualization. Try increasing (such as 4) to reduce lag in visualizing large maps.")
 parser.add_argument("--vis_point_size", type=float, default=0.003, help="Visualization point size")
 parser.add_argument("--log_metrics", action="store_true", help="Include drift diagnostics when logging poses")
+parser.add_argument("--sl4_noise_sigma", type=float, default=0.05, help="Base sigma for SL(4) relative constraints")
+parser.add_argument("--sl4_projective_scale", type=float, default=5.0, help="Penalty scaling for projective coordinates in SL(4) noise")
+parser.add_argument("--sl4_projective_indices", type=str, default="12,13,14", help="Comma-separated indices within the SL(4) tangent considered projective")
+parser.add_argument("--projective_reg_weight", type=float, default=0.0, help="Weight controlling strength of projective regularizer (0 disables)")
+parser.add_argument("--sl4_soft_rails", action="store_true", help="Add Sim(3) soft-rail factors alongside SL(4) constraints")
+parser.add_argument("--sl4_soft_rail_sigma", type=float, default=0.1, help="Base sigma for Sim(3) soft-rail factors")
+parser.add_argument("--sl4_soft_rail_projective_sigma", type=float, default=10.0, help="Sigma applied to projective entries within soft-rail factors")
 
 def run_pipeline(args):
     """Execute VGGT-SLAM using the provided CLI-style arguments."""
     use_optical_flow_downsample = True
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
+
+    try:
+        projective_indices = tuple(
+            int(part.strip())
+            for part in args.sl4_projective_indices.split(",")
+            if part.strip()
+        )
+    except ValueError as exc:
+        raise ValueError(f"Invalid --sl4_projective_indices '{args.sl4_projective_indices}'") from exc
+    if not projective_indices:
+        projective_indices = (12, 13, 14)
+
+    sl4_noise_cfg = SL4NoiseConfig(
+        base_sigma=args.sl4_noise_sigma,
+        projective_scale=args.sl4_projective_scale,
+        projective_indices=projective_indices,
+    )
+    sl4_settings = SL4OptimizerSettings(
+        noise=sl4_noise_cfg,
+        projective_reg_weight=args.projective_reg_weight,
+        soft_rails=args.sl4_soft_rails,
+        soft_rail_sigma=args.sl4_soft_rail_sigma,
+        soft_rail_projective_sigma=args.sl4_soft_rail_projective_sigma,
+    )
 
     solver = Solver(
         init_conf_threshold=args.conf_threshold,
@@ -47,6 +80,7 @@ def run_pipeline(args):
         gradio_mode=False,
         vis_stride = args.vis_stride,
         vis_point_size = args.vis_point_size,
+        sl4_settings=sl4_settings,
     )
 
     print("Initializing and loading VGGT model...")
@@ -112,6 +146,17 @@ def run_pipeline(args):
         "last_optimization": solver.graph.get_last_optimization_stats(),
         "log_path": None,
         "dense_log_dir": None,
+        "sl4_settings": {
+            "noise": {
+                "base_sigma": sl4_noise_cfg.base_sigma,
+                "projective_scale": sl4_noise_cfg.projective_scale,
+                "projective_indices": list(projective_indices),
+            },
+            "projective_reg_weight": args.projective_reg_weight,
+            "soft_rails": args.sl4_soft_rails,
+            "soft_rail_sigma": args.sl4_soft_rail_sigma,
+            "soft_rail_projective_sigma": args.sl4_soft_rail_projective_sigma,
+        } if not args.use_sim3 else None,
     }
 
     if not args.vis_map:
