@@ -1,13 +1,30 @@
 # Changelog
 
-## [Unreleased] – Milestone 0 Instrumentation
-- Added optional drift diagnostics (singular values and projective row norms) to `GraphMap.write_poses_to_file` for downstream analysis.
-- Captured pre/post optimization errors and per-factor residuals in `PoseGraph.optimize`, exposing a structured summary for evaluation tooling.
-- Introduced `--log_metrics` CLI flag and `run_pipeline` helper in `main.py` to make pose logging reusable by automation scripts.
-- Added `scripts/run_baseline_eval.py` to replay datasets in SL(4) and Sim(3) modes, store runtime summaries, and plot accumulated drift metrics under `assets/diagnostics/`.
-- Added configurable SL(4) noise shaping (`make_sl4_noise`) with projective-focused penalties, projective regularizer factors, soft Sim(3) rails, and marginal covariance logging for tracking poorly constrained modes.
-- Exposed new CLI controls (`--sl4_projective_scale`, `--projective_reg_weight`, `--sl4_soft_rails`, etc.) and plumbed them through the solver for experimentation during Milestone 1.
-- Upgraded projective RANSAC with confidence-weighted sampling, weighted DLT refinement, degeneracy checks, and per-edge diagnostics (inlier ratio, RMS error, quality metrics) to stabilise SL(4) homography estimation.
-- Added automatic fallbacks to Sim(3) when projective shear/projective terms exceed thresholds and surfaced evaluation metadata through `solver.edge_stats` and pipeline summaries.
-- Submaps now record raw/processed intrinsics statistics; solver exports per-edge and per-submap diagnostics plus review flags for drift triage.
-- Added calibration override (`--fix_intrinsics`), exponential moving average smoothing (`--intrinsics_alpha`), and a shared-intrinsics adjustment pass to enforce cross-submap consistency.
+## [Unreleased] – SL(4) Drift Stabilisation
+
+### Milestone 0 – Baseline Instrumentation
+- `GraphMap.write_poses_to_file` now logs per-frame SL(4) diagnostics (singular values, projective norms) enabling drift tracking across revisions.
+- `PoseGraph.optimize` surfaces initial/final LM error, runtime, per-factor residual snapshots, and marginal variances to highlight weakly constrained modes.
+- `run_pipeline` helper and `--log_metrics` flag make pose/intrinsics logging reusable for scripts.
+- Introduced `scripts/run_baseline_eval.py` to replay `office_loop` and custom datasets in SL(4)/Sim(3), plot accumulated drift, and persist regression summaries.
+
+### Milestone 1 – SL(4) Regularisation
+- Added `SL4NoiseConfig`/`make_sl4_noise` to emphasise projective components and centralise noise tuning.
+- Implemented `ProjectiveRegularizerFactor` and optional Sim(3) “soft rails” (`--sl4_soft_rails`) to damp perspective drift while retaining SL(4) expressiveness.
+- `PoseGraph` now attaches regularisers on node creation, pairs between-factors with Sim(3) projections, and records marginal diagnostics.
+- CLI exposes `--projective_reg_weight`, `--sl4_projective_scale`, and soft-rail sigmas; documentation in `docs/sl4_regularization.md` covers recommended tuning.
+
+### Milestone 2 – Robust Homography Estimation
+- Replaced the projective RANSAC pipeline with confidence-weighted sampling, degeneracy checks (planarity, parallax), weighted DLT, and nonlinear refinement.
+- Added quality metrics (condition number, projective row norms) and structured `HomographyEstimationResult` with fallbacks to Sim(3) plus review flags.
+- Solver records per-edge diagnostics (`inlier_ratio`, `rms_error`, fallback reason) and logs them through `edge_stats`.
+
+### Milestone 3 – Intrinsics Consistency
+- Submaps capture raw vs. processed intrinsics, compute fx/fy/cx/cy statistics, and store review flags for regression triage.
+- Solver supports fixed calibration (`--fix_intrinsics` with schema in `docs/calibration_schema.md`), EMA smoothing (`--intrinsics_alpha`), and shared post-optimization adjustments (`--shared_intrinsics`).
+- Pipeline summaries now include `intrinsics_mode`, per-submap reports, and adjustment counts for auditing.
+
+### Milestone 4 – Regression & Rollout
+- `scripts/run_baseline_eval.py` sweeps named configs (`sl4_raw`, `sl4_ema`, `sl4_shared`, `sl4_fixed`, `sim3`), validates calibration paths, and emits JSON/CSV/Markdown summaries with drift metrics and loop statistics.
+- Added rollout documentation: stabiliser tuning (`docs/sl4_regularization.md`), calibration schema (`docs/calibration_schema.md`), regression/testing guide (`docs/testing_rollout.md`), and release checklist (`docs/release_checklist.md`).
+- README highlights new stabilisation flags and directs users to the testing guide for end-to-end comparisons.

@@ -12,9 +12,11 @@ regressions.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -24,7 +26,11 @@ import numpy as np
 import main as slam_main
 
 
-ModeConfig = Tuple[str, bool]
+@dataclass(frozen=True)
+class EvalRunConfig:
+    name: str
+    use_sim3: bool
+    overrides: Dict[str, object]
 
 
 def parse_args() -> argparse.Namespace:
@@ -67,6 +73,30 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override the confidence percentile for filtering points.",
     )
+    parser.add_argument(
+        "--configs",
+        type=str,
+        default=None,
+        help="Comma-separated list of evaluation config names to run (default runs all).",
+    )
+    parser.add_argument(
+        "--calibration-json",
+        type=str,
+        default=None,
+        help="Optional calibration JSON used for fixed-intrinsics configs.",
+    )
+    parser.add_argument(
+        "--intrinsics-alpha",
+        type=float,
+        default=0.1,
+        help="Default EMA coefficient used in the smoothing config.",
+    )
+    parser.add_argument(
+        "--shared-threshold",
+        type=float,
+        default=5e-4,
+        help="L2 threshold for shared-intrinsics adjustments in regression configs.",
+    )
     return parser.parse_args()
 
 
@@ -81,6 +111,53 @@ def ensure_dataset(path: Path) -> Optional[Path]:
         for candidate in path.rglob("*.jpg"):
             return candidate.parent
     return None
+
+
+def default_evaluation_configs(args: argparse.Namespace) -> List[EvalRunConfig]:
+    calib_path: Optional[str] = None
+    if args.calibration_json:
+        path = Path(args.calibration_json).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"Calibration file not found: {path}")
+        calib_path = str(path)
+
+    configs = [
+        EvalRunConfig("sl4_raw", use_sim3=False, overrides={}),
+        EvalRunConfig(
+            "sl4_ema",
+            use_sim3=False,
+            overrides={"intrinsics_alpha": args.intrinsics_alpha},
+        ),
+        EvalRunConfig(
+            "sl4_shared",
+            use_sim3=False,
+            overrides={
+                "intrinsics_alpha": args.intrinsics_alpha,
+                "shared_intrinsics": True,
+                "shared_intrinsics_threshold": args.shared_threshold,
+            },
+        ),
+        EvalRunConfig("sim3", use_sim3=True, overrides={}),
+    ]
+
+    if calib_path is not None:
+        configs.append(
+            EvalRunConfig(
+                "sl4_fixed",
+                use_sim3=False,
+                overrides={"fix_intrinsics": calib_path},
+            )
+        )
+
+    if args.configs:
+        requested = {name.strip() for name in args.configs.split(",") if name.strip()}
+        config_map = {cfg.name: cfg for cfg in configs}
+        missing = requested - set(config_map)
+        if missing:
+            raise ValueError(f"Unknown config names requested: {sorted(missing)}")
+        configs = [config_map[name] for name in requested]
+
+    return configs
 
 
 def prepare_datasets(args: argparse.Namespace) -> List[Tuple[str, Path]]:
@@ -118,13 +195,13 @@ def prepare_datasets(args: argparse.Namespace) -> List[Tuple[str, Path]]:
 
 def build_run_args(
     dataset_path: Path,
-    use_sim3: bool,
+    config: EvalRunConfig,
     log_path: Path,
     script_args: argparse.Namespace,
 ) -> argparse.Namespace:
     cli_defaults = slam_main.parser.parse_args([])
     cli_defaults.image_folder = str(dataset_path)
-    cli_defaults.use_sim3 = use_sim3
+    cli_defaults.use_sim3 = config.use_sim3
     cli_defaults.log_results = True
     cli_defaults.log_metrics = True
     cli_defaults.log_path = str(log_path)
@@ -139,6 +216,11 @@ def build_run_args(
         cli_defaults.overlapping_window_size = script_args.overlap
     if script_args.conf_threshold is not None:
         cli_defaults.conf_threshold = script_args.conf_threshold
+
+    for key, value in config.overrides.items():
+        if value is None:
+            continue
+        setattr(cli_defaults, key, value)
 
     return cli_defaults
 
@@ -194,16 +276,16 @@ def run_evaluations(args: argparse.Namespace) -> List[Dict[str, object]]:
     output_root.mkdir(parents=True, exist_ok=True)
 
     datasets = prepare_datasets(args)
-    modes: Iterable[ModeConfig] = (("sl4", False), ("sim3", True))
+    configs = default_evaluation_configs(args)
     summaries: List[Dict[str, object]] = []
 
     for dataset_name, dataset_path in datasets:
-        for mode_name, use_sim3 in modes:
-            run_dir = output_root / dataset_name / mode_name
+        for config in configs:
+            run_dir = output_root / dataset_name / config.name
             run_dir.mkdir(parents=True, exist_ok=True)
             log_path = run_dir / "poses_with_metrics.txt"
 
-            run_args = build_run_args(dataset_path, use_sim3, log_path, args)
+            run_args = build_run_args(dataset_path, config, log_path, args)
 
             start = time.perf_counter()
             run_summary = slam_main.run_pipeline(run_args)
@@ -213,7 +295,8 @@ def run_evaluations(args: argparse.Namespace) -> List[Dict[str, object]]:
                 {
                     "dataset": dataset_name,
                     "dataset_path": str(dataset_path),
-                    "mode": mode_name,
+                    "config": config.name,
+                    "use_sim3": config.use_sim3,
                     "runtime_sec": runtime_sec,
                     "metrics_log": str(log_path),
                     "output_dir": str(run_dir),
@@ -228,7 +311,7 @@ def run_evaluations(args: argparse.Namespace) -> List[Dict[str, object]]:
                 frame_ids,
                 accumulated,
                 drift_plot_path,
-                title=f"{dataset_name} ({mode_name}) drift",
+                title=f"{dataset_name} ({config.name}) drift",
             )
 
             run_summary["drift_plot"] = str(drift_plot_path)
@@ -248,7 +331,74 @@ def run_evaluations(args: argparse.Namespace) -> List[Dict[str, object]]:
     with open(master_summary_path, "w", encoding="utf-8") as fh:
         json.dump(summaries, fh, indent=2)
 
+    write_summary_tables(summaries, output_root)
+
     return summaries
+
+
+def write_summary_tables(summaries: List[Dict[str, object]], output_root: Path) -> None:
+    if not summaries:
+        return
+
+    csv_path = output_root / "baseline_eval_summary.csv"
+    md_path = output_root / "baseline_eval_summary.md"
+
+    fieldnames = [
+        "dataset",
+        "config",
+        "use_sim3",
+        "num_frames",
+        "runtime_sec",
+        "loop_closures",
+        "loop_success",
+        "scale_drift",
+        "shear_drift",
+        "projective_bias",
+        "intrinsics_mode",
+        "intrinsics_adjustments",
+        "metrics_log",
+    ]
+
+    def to_row(summary: Dict[str, object]) -> Dict[str, object]:
+        drift = summary.get("drift_final", {}) or {}
+        num_closures = int(summary.get("num_loop_closures", 0))
+        adjustments = summary.get("intrinsics_adjustments", []) or []
+        return {
+            "dataset": summary.get("dataset"),
+            "config": summary.get("config"),
+            "use_sim3": bool(summary.get("use_sim3", False)),
+            "num_frames": int(summary.get("num_frames", 0)),
+            "runtime_sec": float(summary.get("runtime_sec", float("nan"))),
+            "loop_closures": num_closures,
+            "loop_success": bool(num_closures > 0),
+            "scale_drift": float(drift.get("scale", float("nan"))),
+            "shear_drift": float(drift.get("shear", float("nan"))),
+            "projective_bias": float(drift.get("projective_bias", float("nan"))),
+            "intrinsics_mode": summary.get("intrinsics_mode"),
+            "intrinsics_adjustments": len(adjustments),
+            "metrics_log": summary.get("metrics_log"),
+        }
+
+    rows = [to_row(summary) for summary in summaries]
+
+    with open(csv_path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write("| " + " | ".join(fieldnames) + " |\n")
+        fh.write("|" + "|".join([" --- " for _ in fieldnames]) + "|\n")
+        for row in rows:
+            formatted = []
+            for name in fieldnames:
+                value = row[name]
+                if isinstance(value, float):
+                    formatted.append(f"{value:.4f}" if math.isfinite(value) else "nan")
+                else:
+                    formatted.append(str(value))
+            fh.write("| " + " | ".join(formatted) + " |\n")
 
 
 def main() -> None:

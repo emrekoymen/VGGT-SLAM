@@ -116,12 +116,36 @@ See main.py or run `--help` from main.py to view all parameters.
 We use SL(4) mode by default, and Sim(3) mode can be enabled with `--use_sim3`. Sim(3) mode will generally have less drift than SL(4) but will not always 
 be sufficient for alignment (see paper for in depth discussion on the advantages of SL(4)).
 
+### Stabilisation Flags
+
+The SL(4) pipeline now exposes additional controls to manage projective drift:
+
+- `--projective_reg_weight`, `--sl4_projective_scale`, `--sl4_soft_rails` tune the SL(4)
+  regulariser (see `docs/sl4_regularization.md`).
+- `--intrinsics_alpha` enables an exponential moving average on predicted intrinsics;
+  combine with `--shared_intrinsics` to align submaps after optimisation.
+- `--fix_intrinsics calib.json` overrides VGGT intrinsics with a calibrated matrix
+  described in `docs/calibration_schema.md`.
+
+Example configuration for handheld indoor footage:
+
+```
+python main.py --image_folder office_loop \
+  --intrinsics_alpha 0.1 --shared_intrinsics \
+  --projective_reg_weight 3.0 --sl4_soft_rails
+```
+
 ---
 
 ## Running Evaluations
 
 To automatically run evaluation on TUM and 7-Scenes datasets, first install the datasets using the provided download instructions from [MASt3R-SLAM](https://github.com/rmurai0610/MASt3R-SLAM?tab=readme-ov-file#examples). Set the download location of MASt3R-SLAM by setting *abs_dir* in the bash scripts 
 */evals/eval_tum.sh* and */evals/eval_7scenes.sh*
+
+For local regression of the stabilisation pipeline, use `scripts/run_baseline_eval.py`
+which now sweeps common SL(4)/Sim(3) configurations and emits JSON, CSV, and Markdown
+summaries under `assets/diagnostics/`. See `docs/testing_rollout.md` for a comparison
+checklist.
 
 #### In Tum Dataset
 
@@ -179,4 +203,3 @@ If our code is helpful, please cite our paper as follows:
   year={2025}
 }
 ```
-
